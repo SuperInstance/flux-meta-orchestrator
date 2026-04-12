@@ -8,12 +8,12 @@ tasks, checks dependencies, and produces fleet-wide reports.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 # Import sibling modules
 from .fleet_scanner import FleetSnapshot
-from .gap_analyzer import Gap, GapType, Severity
+from .gap_analyzer import Gap, GapType, Severity, calculate_priority_score
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +54,7 @@ class Assignment:
     priority: int = 0  # lower = higher priority
     status: str = AssignmentStatus.PENDING
     assigned_at: str = field(
-        default_factory=lambda: datetime.utcnow().isoformat() + "Z"
+        default_factory=lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     )
     notes: str = ""
 
@@ -313,15 +313,13 @@ class WorkCoordinator:
         return deps
 
     @staticmethod
-    def _work_item_priority(item: WorkItem) -> int:
-        """Numeric priority (lower = more urgent)."""
-        sev_map = {
-            Severity.CRITICAL: 0,
-            Severity.HIGH: 1,
-            Severity.MEDIUM: 2,
-            Severity.LOW: 3,
-        }
-        sev = sev_map.get(item.gap_severity, 2) if item.gap_severity else 2
-        effort_map = {"trivial": 0, "small": 1, "medium": 2, "large": 3, "epic": 4}
-        eff = effort_map.get(item.estimated_effort, 2)
-        return sev * 10 + eff
+    def _work_item_priority(item: WorkItem) -> float:
+        """
+        Numeric priority (lower = more urgent).
+
+        Uses the canonical ``calculate_priority_score`` from GapAnalyzer,
+        negated so that ascending sort puts highest-urgency first.
+        This ensures Gap analysis and Work coordination agree on ordering.
+        """
+        sev = item.gap_severity if item.gap_severity else Severity.MEDIUM
+        return -calculate_priority_score(sev, item.estimated_effort)

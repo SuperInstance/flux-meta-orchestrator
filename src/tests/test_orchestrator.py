@@ -6,9 +6,10 @@ Uses only stdlib (unittest + unittest.mock). No external deps.
 
 from __future__ import annotations
 
+import base64
 import json
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch, PropertyMock
 
 # Ensure imports work when running from the project root
@@ -35,6 +36,7 @@ from src.gap_analyzer import (
     GapAnalyzer,
     GapType,
     Severity,
+    calculate_priority_score,
 )
 from src.work_coordinator import (
     Assignment,
@@ -56,8 +58,8 @@ def _make_repo_info(
 ) -> RepoInfo:
     pushed_at = None
     if pushed_days_ago is not None:
-        dt = datetime.utcnow() - timedelta(days=pushed_days_ago)
-        pushed_at = dt.isoformat() + "Z"
+        dt = datetime.now(timezone.utc) - timedelta(days=pushed_days_ago)
+        pushed_at = dt.isoformat().replace("+00:00", "Z")
     return RepoInfo(
         name=name,
         full_name=f"SuperInstance/{name}",
@@ -506,6 +508,296 @@ class TestWorkCoordinator(unittest.TestCase):
         self.assertGreater(timeline.estimated_days_sequential, 0)
         self.assertGreaterEqual(timeline.estimated_days_parallel, 0)
         self.assertGreaterEqual(timeline.blockers, 0)
+
+
+# ---------------------------------------------------------------------------
+# get_bottles() tests
+# ---------------------------------------------------------------------------
+
+class TestGetBottles(unittest.TestCase):
+    """Comprehensive tests for FleetScanner.get_bottles()."""
+
+    def _make_scanner(self) -> tuple[FleetScanner, MagicMock]:
+        scanner = FleetScanner(token="fake-token", org="TestOrg")
+        scanner._request = MagicMock()  # type: ignore[assignment]
+        return scanner, scanner._request  # type: ignore[union-attr]
+
+    @staticmethod
+    def _b64_json(obj: dict) -> str:
+        """Encode a dict as a base64 JSON string (as GitHub API would)."""
+        return base64.b64encode(json.dumps(obj).encode("utf-8")).decode("utf-8")
+
+    def test_valid_bottle_message(self):
+        """A valid .bottles/*.json file is parsed into a BottleMessage."""
+        scanner, mock_req = self._make_scanner()
+        bottle_content = {"sender": "agent-a", "timestamp": "2025-04-10T12:00:00Z", "content": "Hello!"}
+        mock_req.side_effect = [
+            # get_repo_tree response
+            {"tree": [{"path": ".bottles/msg1.json", "type": "file", "sha": "abc"}]},
+            # contents API response
+            {"content": self._b64_json(bottle_content), "encoding": "base64"},
+        ]
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(len(bottles), 1)
+        self.assertEqual(bottles[0].repo, "repo-a")
+        self.assertEqual(bottles[0].path, ".bottles/msg1.json")
+        self.assertEqual(bottles[0].sender, "agent-a")
+        self.assertEqual(bottles[0].timestamp, "2025-04-10T12:00:00Z")
+        self.assertEqual(bottles[0].content, "Hello!")
+
+    def test_multiple_bottles(self):
+        """Multiple .bottles/*.json files are all returned."""
+        scanner, mock_req = self._make_scanner()
+        b1 = {"sender": "a", "timestamp": "T1", "content": "msg1"}
+        b2 = {"sender": "b", "timestamp": "T2", "content": "msg2"}
+        mock_req.side_effect = [
+            {"tree": [
+                {"path": ".bottles/one.json", "type": "file", "sha": "a"},
+                {"path": ".bottles/two.json", "type": "file", "sha": "b"},
+            ]},
+            {"content": self._b64_json(b1), "encoding": "base64"},
+            {"content": self._b64_json(b2), "encoding": "base64"},
+        ]
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(len(bottles), 2)
+        self.assertEqual(bottles[0].sender, "a")
+        self.assertEqual(bottles[1].sender, "b")
+
+    def test_pre_fetched_tree(self):
+        """When a tree is passed, get_repo_tree is NOT called (no double fetch)."""
+        scanner, mock_req = self._make_scanner()
+        b1 = {"sender": "x", "timestamp": "T", "content": "c"}
+        mock_req.side_effect = [
+            # Only the contents API call, NOT the tree call
+            {"content": self._b64_json(b1), "encoding": "base64"},
+        ]
+        tree = [TreeNode(path=".bottles/hello.json", name="hello.json", type="file")]
+        bottles = scanner.get_bottles("repo-a", tree=tree)
+        self.assertEqual(len(bottles), 1)
+        self.assertEqual(bottles[0].sender, "x")
+        # Only 1 call (contents), not 2 (tree + contents)
+        self.assertEqual(mock_req.call_count, 1)
+
+    def test_no_bottles_directory(self):
+        """Repos without .bottles/ directory return empty list."""
+        scanner, mock_req = self._make_scanner()
+        mock_req.return_value = {
+            "tree": [
+                {"path": "README.md", "type": "file", "sha": "a"},
+                {"path": "src/main.py", "type": "file", "sha": "b"},
+            ]
+        }
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(bottles, [])
+
+    def test_bottles_dir_only_non_json_files(self):
+        """Non-.json files in .bottles/ are skipped."""
+        scanner, mock_req = self._make_scanner()
+        mock_req.return_value = {
+            "tree": [
+                {"path": ".bottles/readme.txt", "type": "file", "sha": "a"},
+                {"path": ".bottles/data.csv", "type": "file", "sha": "b"},
+            ]
+        }
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(bottles, [])
+
+    def test_malformed_base64(self):
+        """Invalid base64 content is silently skipped."""
+        scanner, mock_req = self._make_scanner()
+        mock_req.side_effect = [
+            {"tree": [{"path": ".bottles/bad.json", "type": "file", "sha": "a"}]},
+            {"content": "not-valid-base64!!!", "encoding": "base64"},
+        ]
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(bottles, [])
+
+    def test_malformed_json(self):
+        """Valid base64 but invalid JSON is silently skipped."""
+        scanner, mock_req = self._make_scanner()
+        raw = base64.b64encode(b"this is not json").decode("utf-8")
+        mock_req.side_effect = [
+            {"tree": [{"path": ".bottles/bad.json", "type": "file", "sha": "a"}]},
+            {"content": raw, "encoding": "base64"},
+        ]
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(bottles, [])
+
+    def test_json_missing_expected_keys(self):
+        """Valid JSON missing sender/timestamp/content uses defaults."""
+        scanner, mock_req = self._make_scanner()
+        raw = base64.b64encode(json.dumps({"foo": "bar"}).encode("utf-8")).decode("utf-8")
+        mock_req.side_effect = [
+            {"tree": [{"path": ".bottles/minimal.json", "type": "file", "sha": "a"}]},
+            {"content": raw, "encoding": "base64"},
+        ]
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(len(bottles), 1)
+        self.assertEqual(bottles[0].sender, "")
+        self.assertEqual(bottles[0].timestamp, "")
+        self.assertEqual(bottles[0].content, "")
+
+    def test_contents_api_error(self):
+        """If the contents API returns an error, the bottle is skipped."""
+        scanner, mock_req = self._make_scanner()
+        mock_req.side_effect = [
+            {"tree": [{"path": ".bottles/err.json", "type": "file", "sha": "a"}]},
+            {"_error": 404, "_message": "Not Found"},
+        ]
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(bottles, [])
+
+    def test_base64_with_newlines(self):
+        """GitHub API returns base64 with newlines; should still decode."""
+        scanner, mock_req = self._make_scanner()
+        bottle_content = {"sender": "agent", "timestamp": "T", "content": "test"}
+        raw = base64.b64encode(json.dumps(bottle_content).encode("utf-8")).decode("utf-8")
+        # Insert newlines as GitHub does
+        raw_with_newlines = "\n".join(raw[i:i+76] for i in range(0, len(raw), 76))
+        mock_req.side_effect = [
+            {"tree": [{"path": ".bottles/wrapped.json", "type": "file", "sha": "a"}]},
+            {"content": raw_with_newlines, "encoding": "base64"},
+        ]
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(len(bottles), 1)
+        self.assertEqual(bottles[0].content, "test")
+
+    def test_empty_bottles_dir(self):
+        """Empty .bottles/ dir (only the dir entry, no files) returns []."""
+        scanner, mock_req = self._make_scanner()
+        mock_req.return_value = {
+            "tree": [
+                {"path": ".bottles", "type": "dir", "sha": "a"},
+            ]
+        }
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(bottles, [])
+
+    def test_nested_bottles_paths(self):
+        """Nested paths under .bottles/ like .bottles/sub/deep.json are found."""
+        scanner, mock_req = self._make_scanner()
+        b1 = {"sender": "deep", "timestamp": "T", "content": "nested"}
+        mock_req.side_effect = [
+            {"tree": [{"path": ".bottles/sub/deep.json", "type": "file", "sha": "a"}]},
+            {"content": self._b64_json(b1), "encoding": "base64"},
+        ]
+        bottles = scanner.get_bottles("repo-a")
+        self.assertEqual(len(bottles), 1)
+        self.assertEqual(bottles[0].path, ".bottles/sub/deep.json")
+
+
+# ---------------------------------------------------------------------------
+# Unified priority scoring tests
+# ---------------------------------------------------------------------------
+
+class TestUnifiedPriorityScoring(unittest.TestCase):
+    """Verify GapAnalyzer and WorkCoordinator use the same priority logic."""
+
+    def test_calculate_priority_score_critical_trivial(self):
+        score = calculate_priority_score(Severity.CRITICAL, "trivial")
+        self.assertEqual(score, 100 - 5)  # 95
+
+    def test_calculate_priority_score_low_epic(self):
+        score = calculate_priority_score(Severity.LOW, "epic")
+        self.assertEqual(score, 25 - 25)  # 0
+
+    def test_gap_property_uses_canonical_scorer(self):
+        gap = Gap(GapType.MISSING_TESTS, Severity.HIGH, "r", "d", "a", "small")
+        expected = calculate_priority_score(Severity.HIGH, "small")
+        self.assertEqual(gap.priority_score, expected)
+
+    def test_work_coordinator_negates_canonical_score(self):
+        """WorkCoordinator._work_item_priority returns -score (ascending sort)."""
+        item = WorkItem(
+            title="test", description="d", repo="r",
+            estimated_effort="medium",
+            gap_severity=Severity.CRITICAL,
+        )
+        canonical = calculate_priority_score(Severity.CRITICAL, "medium")
+        priority = WorkCoordinator._work_item_priority(item)
+        self.assertEqual(priority, -canonical)
+
+    def test_critical_always_before_low_in_work_queue(self):
+        """Work queue respects unified priority ordering."""
+        gaps = [
+            Gap(GapType.ORPHANED_REPO, Severity.LOW, "a", "d", "a", "trivial"),
+            Gap(GapType.MISSING_IMPLEMENTATION, Severity.CRITICAL, "b", "d", "a", "epic"),
+            Gap(GapType.MISSING_TESTS, Severity.MEDIUM, "c", "d", "a", "medium"),
+        ]
+        coord = WorkCoordinator()
+        items = coord.generate_work_queue(gaps)
+        # CRITICAL should be first regardless of effort
+        self.assertEqual(items[0].gap_severity, Severity.CRITICAL)
+        # LOW should be last
+        self.assertEqual(items[-1].gap_severity, Severity.LOW)
+
+    def test_quick_wins_rank_higher_than_hard_critical(self):
+        """A critical-trivial should outrank a critical-epic."""
+        gaps = [
+            Gap(GapType.MISSING_IMPLEMENTATION, Severity.CRITICAL, "b", "hard", "a", "epic"),
+            Gap(GapType.MISSING_IMPLEMENTATION, Severity.CRITICAL, "a", "quick", "a", "trivial"),
+        ]
+        coord = WorkCoordinator()
+        items = coord.generate_work_queue(gaps)
+        self.assertEqual(items[0].estimated_effort, "trivial")
+        self.assertEqual(items[1].estimated_effort, "epic")
+
+
+# ---------------------------------------------------------------------------
+# raw_errors capture tests
+# ---------------------------------------------------------------------------
+
+class TestRawErrorsCapture(unittest.TestCase):
+    """Verify API errors are accumulated in snapshot.raw_errors."""
+
+    def test_build_fleet_snapshot_captures_tree_error(self):
+        scanner = FleetScanner(token="fake-token", org="TestOrg")
+        # Mock _request directly so errors flow through the real pipeline
+        call_count = 0
+
+        def fake_request(path, method="GET"):
+            nonlocal call_count
+            call_count += 1
+            # First call is get_all_repos via _paginate
+            if "repos" in path and "git/trees" not in path:
+                return [{"name": "repo-a", "full_name": "TestOrg/repo-a"}]
+            # Second call is get_repo_tree -> error
+            if "git/trees" in path:
+                scanner._errors.append(f"{path}: HTTP 404 Not Found")
+                return {"_error": 404, "_message": "Not Found"}
+            return []
+
+        scanner._request = MagicMock(side_effect=fake_request)  # type: ignore[assignment]
+
+        snapshot = scanner.build_fleet_snapshot()
+        self.assertEqual(len(snapshot.raw_errors), 1)
+        self.assertIn("404", snapshot.raw_errors[0])
+
+    def test_build_fleet_snapshot_clears_previous_errors(self):
+        scanner = FleetScanner(token="fake-token", org="TestOrg")
+        scanner.get_all_repos = MagicMock(return_value=[])
+        scanner.get_repo_tree = MagicMock(return_value=[])
+        scanner.get_open_issues = MagicMock(return_value=[])
+        scanner.get_recent_commits = MagicMock(return_value=[])
+        scanner.get_bottles = MagicMock(return_value=[])
+
+        # Pre-populate with stale errors from a previous call
+        scanner._errors = ["old error from before"]
+
+        snapshot = scanner.build_fleet_snapshot()
+        # Previous errors should be cleared (no _request calls = no new errors)
+        self.assertEqual(snapshot.raw_errors, [])
+
+    def test_build_fleet_snapshot_no_errors_when_all_ok(self):
+        scanner = FleetScanner(token="fake-token", org="TestOrg")
+        scanner.get_all_repos = MagicMock(return_value=[])
+        scanner.get_repo_tree = MagicMock(return_value=[])
+        scanner.get_open_issues = MagicMock(return_value=[])
+        scanner.get_recent_commits = MagicMock(return_value=[])
+        scanner.get_bottles = MagicMock(return_value=[])
+
+        snapshot = scanner.build_fleet_snapshot()
+        self.assertEqual(snapshot.raw_errors, [])
 
 
 # ---------------------------------------------------------------------------

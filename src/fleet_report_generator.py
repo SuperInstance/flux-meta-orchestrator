@@ -7,7 +7,7 @@ location (e.g. the fleet-map repo or a status page).
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 # Import sibling modules
@@ -46,7 +46,7 @@ def generate_ecosystem_report(
         Agent assignments. If None, the work-queue section is skipped.
     """
     lines: list[str] = []
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines.append(f"# 🌊 Flux Ecosystem Fleet Report")
     lines.append(f"\n**Generated:** {now}")
     lines.append(f"**Orchestrator:** flux-meta-orchestrator v1.0")
