@@ -54,6 +54,24 @@ _EFFORT_WEIGHT: dict[str, int] = {
 }
 
 
+def calculate_priority_score(severity: Severity, effort: str) -> float:
+    """
+    Canonical priority score shared by GapAnalyzer and WorkCoordinator.
+
+    Formula: ``severity_weight - (effort_weight * 5)``
+    - **Severity** dominates: CRITICAL (100) > HIGH (75) > MEDIUM (50) > LOW (25)
+    - **Effort** provides quick-win bonus: trivial (-5) > epic (-25)
+    - Returns a float; higher score = more urgent.
+
+    This is the single source of truth for priority ordering across the
+    orchestrator.  Gap.priority_score, GapAnalyzer.prioritize_gaps(), and
+    WorkCoordinator._work_item_priority() all derive from this function.
+    """
+    sev = _SEVERITY_WEIGHT.get(severity, 0)
+    eff = _EFFORT_WEIGHT.get(effort, 3)
+    return sev - (eff * 5)
+
+
 @dataclass
 class Gap:
     """A single gap identified in the fleet."""
@@ -66,11 +84,8 @@ class Gap:
 
     @property
     def priority_score(self) -> float:
-        """Higher = should be addressed sooner."""
-        sev = _SEVERITY_WEIGHT.get(self.severity, 0)
-        eff = _EFFORT_WEIGHT.get(self.effort_estimate, 3)
-        # prioritize severity, deprioritize effort (quick wins first)
-        return sev - (eff * 5)
+        """Higher = should be addressed sooner. Delegates to the canonical scorer."""
+        return calculate_priority_score(self.severity, self.effort_estimate)
 
     def __lt__(self, other: Gap) -> bool:
         return self.priority_score > other.priority_score

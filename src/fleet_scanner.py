@@ -13,7 +13,7 @@ import os
 import urllib.request
 import urllib.error
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 
@@ -141,7 +141,7 @@ class FleetSnapshot:
     org: str
     repos: list[RepoSnapshot] = field(default_factory=list)
     scanned_at: str = field(
-        default_factory=lambda: datetime.utcnow().isoformat() + "Z"
+        default_factory=lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     )
     raw_errors: list[str] = field(default_factory=list)
 
@@ -187,6 +187,7 @@ class FleetScanner:
         self.token = token
         self.org = org
         self.base_url = base_url.rstrip("/")
+        self._errors: list[str] = []
         self._headers = {
             "Authorization": f"token {token}",
             "Accept": "application/vnd.github.v3+json",
@@ -203,8 +204,10 @@ class FleetScanner:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
+            self._errors.append(f"{path}: HTTP {exc.code} {exc.reason}")
             return {"_error": exc.code, "_message": exc.reason}
         except Exception as exc:
+            self._errors.append(f"{path}: {exc}")
             return {"_error": -1, "_message": str(exc)}
 
     def _paginate(self, path: str) -> list[dict[str, Any]]:
@@ -315,14 +318,23 @@ class FleetScanner:
             ))
         return commits
 
-    def get_bottles(self, repo_name: str) -> list[BottleMessage]:
+    def get_bottles(self, repo_name: str, tree: list[TreeNode] | None = None) -> list[BottleMessage]:
         """
         Retrieve bottle messages from ``.bottles/`` directory in a repo.
 
         Each ``.json`` file is expected to have keys:
         ``sender``, ``timestamp``, ``content``.
+
+        Parameters
+        ----------
+        repo_name : str
+            Repository name.
+        tree : list[TreeNode] or None
+            Pre-fetched file tree. If None, the tree is fetched
+            automatically via ``get_repo_tree()``.
         """
-        tree = self.get_repo_tree(repo_name)
+        if tree is None:
+            tree = self.get_repo_tree(repo_name)
         bottles: list[BottleMessage] = []
         for node in tree:
             if not node.path.startswith(".bottles/"):
@@ -357,15 +369,19 @@ class FleetScanner:
         """
         Scan every repo in the org and assemble a comprehensive
         ``FleetSnapshot``.
+
+        API errors encountered during the scan are accumulated in
+        ``snapshot.raw_errors`` so callers can inspect what failed.
         """
         snapshot = FleetSnapshot(org=self.org)
+        self._errors = []  # clear from any previous calls
         repos = self.get_all_repos()
 
         for repo in repos:
             tree = self.get_repo_tree(repo.name)
             issues = self.get_open_issues(repo.name)
             commits = self.get_recent_commits(repo.name)
-            bottles = self.get_bottles(repo.name)
+            bottles = self.get_bottles(repo.name, tree=tree)
 
             snapshot.repos.append(RepoSnapshot(
                 info=repo,
@@ -375,5 +391,6 @@ class FleetScanner:
                 bottles=bottles,
             ))
 
-        snapshot.scanned_at = datetime.utcnow().isoformat() + "Z"
+        snapshot.raw_errors = list(self._errors)
+        snapshot.scanned_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         return snapshot
